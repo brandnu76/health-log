@@ -1,4 +1,4 @@
-const CACHE = "health-log-v22";
+const CACHE = "health-log-v23";
 const PRECACHE = [
   "./",
   "./index.html",
