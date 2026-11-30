@@ -239,6 +239,61 @@
   font-size: 0.75rem;
   color: var(--text-subtle);
 }
+.moved-noise,
+.compare-noise,
+.pace-protocol {
+  margin: 0.45rem 0 0;
+  max-width: 46rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-subtle);
+}
+.pace-protocol { margin-top: 0.55rem; }
+.compare-conditions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  margin: -0.35rem 0 0.85rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.conditions-badge {
+  display: inline-block;
+  margin-left: 0.4rem;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.68rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  text-transform: none;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.noise-label {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.68rem;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-subtle);
+}
+.delta-cell .noise-label,
+.moved-item .noise-label {
+  color: var(--text-subtle);
+  font-weight: 500;
+}
+.timeline-item.off-protocol .timeline-dot {
+  background: transparent;
+  border: 2px solid var(--text-subtle);
+  box-shadow: none;
+  opacity: 0.55;
+}
 
 .lean-decline:not([hidden]) {
   margin: 0 0 1rem;

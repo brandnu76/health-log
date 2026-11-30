@@ -7,6 +7,8 @@ The dashboard reads these top-level keys:
   must be the types those renderers accept.
 
 Scans must be a non-empty array, and every scan needs a real YYYY-MM-DD date.
+Optional scans[].conditions is { fasted, offProtocol, note }. Leave it off
+when the conditions were not recorded. Do not invent it.
 Medication fields are not part of the public program card.
 """
 
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = ROOT / "docs" / "data.json"
 DATE_RE_LEN = 10
 MEDICATION_KEYS = ("medication", "medicationStartDate", "medicationNote")
+CONDITION_KEYS = ("fasted", "offProtocol", "note")
 
 
 def fail(message: str) -> None:
@@ -51,6 +54,23 @@ def valid_date(value) -> bool:
     except ValueError:
         return False
     return f"{year:04d}-{month:02d}-{day:02d}" == value
+
+
+def validate_conditions(scan: dict, index: int) -> None:
+    if "conditions" not in scan:
+        return
+    cond = scan["conditions"]
+    label = f"scans[{index}].conditions"
+    if not isinstance(cond, dict):
+        fail(f"{label} must be an object")
+    extra = sorted(set(cond) - set(CONDITION_KEYS))
+    if extra:
+        fail(f"{label} has unknown keys: {', '.join(extra)}")
+    for key in ("fasted", "offProtocol"):
+        if key in cond and cond[key] not in (True, False, None):
+            fail(f"{label}.{key} must be true, false, or null")
+    if "note" in cond and not isinstance(cond["note"], str):
+        fail(f"{label}.note must be a string")
 
 
 def main() -> None:
@@ -90,6 +110,7 @@ def main() -> None:
             fail(f"scans[{index}] must be an object")
         if not valid_date(scan.get("date")):
             fail(f"scans[{index}] must have a YYYY-MM-DD date")
+        validate_conditions(scan, index)
 
     if "program" in data:
         program = require_dict(data["program"], "program")

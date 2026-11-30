@@ -29,6 +29,29 @@
   // (the review band was about 25–30%). The peak window is shown, not flagged.
   const LEAN_LOSS_SHARE_FLAG = 0.25;
   const WEIGHT_FLAT_LB = 0.05;
+  // A scanTime this many minutes outside the protocol window is "Check conditions"
+  // when conditions were not recorded. Change the windows in one place.
+  const PROTOCOL_WINDOW_TOLERANCE_MIN = 90;
+  // Local clock, already stored as scanTime. `before` is exclusive. `from` is inclusive.
+  // Through 2026-11-27 the protocol was ~6:30 AM. From 2026-11-28 it is 8:30–9:00 AM.
+  const PROTOCOL_WINDOWS = [
+    { before: "2026-11-28", start: "06:30", end: "06:30" },
+    { from: "2026-11-28", start: "08:30", end: "09:00" },
+  ];
+  // Own-history noise needs this many non-partial scans on that scale.
+  // Below that, NOISE_FALLBACK is used and labeled as a planning heuristic.
+  const NOISE_MIN_SCANS = 4;
+  // Planning heuristics for consumer BIA, not device specs.
+  // Body fat 1.0 pt, fat and lean mass 1.5 lb, visceral 1 level.
+  // Weight and muscle are the same kind of heuristic so those rows have a fallback too.
+  const NOISE_FALLBACK = {
+    weight: 2,
+    bf: 1,
+    fatMass: 1.5,
+    lean: 1.5,
+    muscleMass: 1.5,
+    visceral: 1,
+  };
   const charts = [];
   let compositionChart = null;
   let appData = null;
@@ -341,6 +364,216 @@
     };
   }
 
+  function isOffProtocol(scan) {
+    return !!(scan && scan.conditions && scan.conditions.offProtocol === true);
+  }
+
+  function trendScans(scans) {
+    return (scans || []).filter((s) => !isOffProtocol(s));
+  }
+
+  function protocolWindowFor(iso) {
+    if (!iso) return null;
+    for (let i = 0; i < PROTOCOL_WINDOWS.length; i++) {
+      const window = PROTOCOL_WINDOWS[i];
+      if (window.before && iso >= window.before) continue;
+      if (window.from && iso < window.from) continue;
+      const start = parseClock(window.start);
+      const end = parseClock(window.end);
+      if (!start || !end) continue;
+      return {
+        start: Math.min(start.minutes, end.minutes),
+        end: Math.max(start.minutes, end.minutes),
+      };
+    }
+    return null;
+  }
+
+  function minutesOutsideProtocol(scan) {
+    const clock = parseClock(scan && scan.scanTime);
+    const window = protocolWindowFor(scan && scan.date);
+    if (!clock || !window) return null;
+    if (clock.minutes < window.start) return window.start - clock.minutes;
+    if (clock.minutes > window.end) return clock.minutes - window.end;
+    return 0;
+  }
+
+  /** "off" when recorded off protocol. "check" when unknown and far outside the window. */
+  function conditionsState(scan) {
+    if (!scan) return null;
+    const recorded = scan.conditions;
+    if (recorded && recorded.offProtocol === true) return "off";
+    if (recorded && recorded.offProtocol === false) return null;
+    const outside = minutesOutsideProtocol(scan);
+    if (outside != null && outside > PROTOCOL_WINDOW_TOLERANCE_MIN) return "check";
+    return null;
+  }
+
+  function conditionNote(scan) {
+    const recorded = scan && scan.conditions;
+    if (!recorded || typeof recorded.note !== "string") return "";
+    return recorded.note.trim();
+  }
+
+  function conditionsBadgeHtml(scan) {
+    const state = conditionsState(scan);
+    if (!state) return "";
+    const label = state === "off" ? "Off protocol" : "Check conditions";
+    const note = conditionNote(scan);
+    const title = note ? ' title="' + escapeHtml(note) + '"' : "";
+    return '<span class="conditions-badge"' + title + ">" + label + "</span>";
+  }
+
+  function noiseMetricKey(metric) {
+    if (metric === "lbm" || metric === "fatFreeMass" || metric === "lean") return "lean";
+    if (metric === "muscle" || metric === "muscleMass") return "muscleMass";
+    return metric;
+  }
+
+  function noiseValue(scan, metric) {
+    const key = noiseMetricKey(metric);
+    if (key === "lean") return leanLb(scan);
+    return numericField(scan, key);
+  }
+
+  function medianNumber(values) {
+    const xs = values.slice().sort((a, b) => a - b);
+    const n = xs.length;
+    if (!n) return null;
+    const mid = Math.floor(n / 2);
+    if (n % 2) return xs[mid];
+    return (xs[mid - 1] + xs[mid]) / 2;
+  }
+
+  /**
+   * Noise band for one metric on one scale. Caller passes that scale's scans only.
+   * History is the median absolute consecutive difference once the scale has
+   * at least NOISE_MIN_SCANS non-partial scans with the metric. Otherwise the
+   * planning heuristic in NOISE_FALLBACK.
+   */
+  function noiseProfile(scans, metric) {
+    const key = noiseMetricKey(metric);
+    const fallback = NOISE_FALLBACK[key];
+    if (fallback == null) return null;
+    const rows = (scans || [])
+      .filter((s) => s && !s.partial)
+      .slice()
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    const base = { metric: key, band: fallback, source: "fallback", scans: rows.length };
+    if (rows.length < NOISE_MIN_SCANS) return base;
+    const values = [];
+    rows.forEach((s) => {
+      const value = noiseValue(s, key);
+      if (value != null) values.push(value);
+    });
+    if (values.length < NOISE_MIN_SCANS) return base;
+    const diffs = [];
+    for (let i = 1; i < values.length; i++) {
+      diffs.push(Math.abs(values[i] - values[i - 1]));
+    }
+    const band = medianNumber(diffs);
+    if (band == null || !Number.isFinite(band)) return base;
+    return {
+      metric: key,
+      band: band,
+      source: "history",
+      scans: values.length,
+      pairs: diffs.length,
+    };
+  }
+
+  function noiseVerdict(delta, profile) {
+    if (delta == null || !profile || profile.band == null || !Number.isFinite(Number(delta))) {
+      return null;
+    }
+    const within = Math.abs(Number(delta)) <= profile.band + 1e-9;
+    return {
+      within: within,
+      text: within ? "within typical scale noise" : "beyond typical noise",
+      profile: profile,
+    };
+  }
+
+  function noiseUnit(metric) {
+    if (metric === "bf") return " pt";
+    if (metric === "visceral") return "";
+    return " lb";
+  }
+
+  function noiseTitle(profile) {
+    if (!profile) return "";
+    const band = fmt.flex(profile.band, 2) + noiseUnit(profile.metric);
+    if (profile.source === "history") {
+      return "Median absolute scan-to-scan change on this scale: " + band + ". Not a device spec.";
+    }
+    return "Planning heuristic for consumer BIA, not a device spec: " + band + ".";
+  }
+
+  function noiseLabelHtml(verdict) {
+    if (!verdict) return "";
+    return (
+      '<span class="noise-label" title="' +
+      escapeHtml(noiseTitle(verdict.profile)) +
+      '">' +
+      verdict.text +
+      "</span>"
+    );
+  }
+
+  function noiseCaption(profiles) {
+    const list = (profiles || []).filter(Boolean);
+    if (!list.length) return "";
+    const history = list.some((p) => p.source === "history");
+    const fallback = list.some((p) => p.source === "fallback");
+    if (history && fallback) {
+      return "Noise bands with at least 4 scans on this scale are the median absolute scan-to-scan change. The others are planning heuristics for consumer BIA, not device specs.";
+    }
+    if (history) {
+      return "Noise band is the median absolute scan-to-scan change on this scale, not a device spec.";
+    }
+    return "Noise bands are planning heuristics for consumer BIA, not device specs. This scale has fewer than 4 scans, so its own history is not used yet.";
+  }
+
+  function fadeColor(color, alpha) {
+    const hex = String(color || "").trim();
+    const match = hex.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (!match) return color;
+    let h = match[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  }
+
+  /**
+   * Hollow, faded points for scans with conditions.offProtocol === true.
+   * No-op when none of the points are off protocol, so on-protocol charts stay as they were.
+   */
+  function markOffProtocolPoints(dataset, offFlags, colorAt, solidBorder, segmentColor) {
+    if (!dataset || !offFlags || !offFlags.some(Boolean)) return;
+    dataset.$offProtocol = offFlags.slice();
+    const fills = [];
+    const borders = [];
+    offFlags.forEach((off, i) => {
+      const color = colorAt(i);
+      fills.push(off ? "transparent" : color);
+      borders.push(off ? fadeColor(color, 0.45) : solidBorder);
+    });
+    dataset.pointBackgroundColor = fills;
+    dataset.pointBorderColor = borders;
+    const flags = dataset.$offProtocol;
+    dataset.segment = {
+      borderColor(ctx) {
+        const solid = segmentColor();
+        const i0 = ctx && ctx.p0DataIndex;
+        const i1 = ctx && ctx.p1DataIndex;
+        if (i0 == null || i1 == null || !(flags[i0] || flags[i1])) return solid;
+        return fadeColor(solid, 0.35);
+      },
+    };
+  }
+
   function shiftIso(iso, days) {
     const d = new Date(iso + "T12:00:00");
     d.setDate(d.getDate() + days);
@@ -398,7 +631,7 @@
   function smoothPointsFor(scans, key) {
     return ewmaSeries(
       (scans || [])
-        .filter((s) => !s.partial && metricValue(s, key) != null)
+        .filter((s) => !s.partial && !isOffProtocol(s) && metricValue(s, key) != null)
         .map((s) => ({ x: s.date, y: metricValue(s, key) }))
     );
   }
@@ -932,14 +1165,24 @@
     if (heightIn == null) return [];
     return (scans || [])
       .filter((s) => whtrOf(s, heightIn) != null)
-      .map((s) => ({ x: s.date, y: whtrOf(s, heightIn), label: s.label }));
+      .map((s) => ({
+        x: s.date,
+        y: whtrOf(s, heightIn),
+        label: s.label,
+        offProtocol: isOffProtocol(s),
+      }));
   }
 
   function rfmSeries(scans, heightIn, sex) {
     if (heightIn == null || rfmConstant(sex) == null) return [];
     return (scans || [])
       .filter((s) => rfmOf(s, heightIn, sex) != null)
-      .map((s) => ({ x: s.date, y: rfmOf(s, heightIn, sex), label: s.label }));
+      .map((s) => ({
+        x: s.date,
+        y: rfmOf(s, heightIn, sex),
+        label: s.label,
+        offProtocol: isOffProtocol(s),
+      }));
   }
 
   function setChartNote(id, text) {
@@ -1611,7 +1854,12 @@
       if (scanDeviceId(s) !== "segmental") return;
       const y = ecwRatioOf(s);
       if (y == null) return;
-      points.push({ x: s.date, y: y, outside: ecwOutsideRef(y) });
+      points.push({
+        x: s.date,
+        y: y,
+        outside: ecwOutsideRef(y),
+        offProtocol: isOffProtocol(s),
+      });
     });
     if (!points.length) {
       setChartEmpty(
@@ -1709,8 +1957,11 @@
       : "No official scan on this scale · " + deviceName;
 
     function columnHead(prefix, scan) {
-      if (!scan || (latest && scan.id === latest.id)) return prefix;
-      return prefix + " · " + fmt.date(scan.date);
+      const text =
+        !scan || (latest && scan.id === latest.id)
+          ? prefix
+          : prefix + " · " + fmt.date(scan.date);
+      return escapeHtml(text) + conditionsBadgeHtml(scan);
     }
 
     const metrics = [
@@ -1781,12 +2032,13 @@
       "<h2>Scan report</h2>" +
       '<p class="print-report-meta">' +
       escapeHtml(meta) +
+      conditionsBadgeHtml(latest) +
       "</p>" +
       '<table class="print-report-table"><thead><tr>' +
       '<th scope="col">Metric</th><th scope="col">Latest</th><th scope="col">' +
-      escapeHtml(columnHead("Vs previous", previous)) +
+      columnHead("Vs previous", previous) +
       '</th><th scope="col">' +
-      escapeHtml(columnHead("Vs earliest", earliest)) +
+      columnHead("Vs earliest", earliest) +
       "</th></tr></thead><tbody>" +
       rows +
       "</tbody></table>" +
@@ -1807,7 +2059,7 @@
     if (!latest) {
       metaEl.textContent = (device.label || "Current scale") + " · no official scan yet";
     } else {
-      metaEl.textContent =
+      const metaText =
         fmt.date(latest.date) +
         (latestClock ? " · " + latestClock.text : "") +
         " · " +
@@ -1817,6 +2069,7 @@
         " · " +
         baseWord +
         " & prior full";
+      metaEl.innerHTML = escapeHtml(metaText) + conditionsBadgeHtml(latest);
     }
     renderScanTimeNote(data, latest);
 
@@ -2024,6 +2277,7 @@
         y: metricValue(s, key),
         label: s.label,
         device: scanDeviceId(s),
+        offProtocol: isOffProtocol(s),
       }));
   }
 
@@ -2240,6 +2494,13 @@
       },
     ];
     if (pointRoles) datasets[0].$pointRoles = pointRoles;
+    markOffProtocolPoints(
+      datasets[0],
+      points.map((p) => !!(p && p.offProtocol)),
+      (i) => (pointRoles ? seriesColor(pointRoles[i], colors) : colors.accent),
+      pointBorder,
+      () => seriesColor("accent", chartColors())
+    );
     if (smoothValues) {
       const smoothColor = seriesColor("smooth", colors);
       datasets.push({
@@ -2352,6 +2613,7 @@
     const fatExtent = extentPad(fat);
     const lbmExtent = extentPad(lbm);
     const pointBorder = cssVar("--bg") || "#0f1419";
+    const offFlags = rows.map((s) => isOffProtocol(s));
     const axisTitleFont = {
       family: "Inter, system-ui, sans-serif",
       size: 11,
@@ -2480,6 +2742,23 @@
     });
     chart.$colorRoles = ["fat", "lean"];
     chart.$axisRoles = { y: "fat", y1: "lean" };
+    if (offFlags.some(Boolean)) {
+      markOffProtocolPoints(
+        chart.data.datasets[0],
+        offFlags,
+        () => seriesColor("fat", chartColors()),
+        pointBorder,
+        () => seriesColor("fat", chartColors())
+      );
+      markOffProtocolPoints(
+        chart.data.datasets[1],
+        offFlags,
+        () => seriesColor("lean", chartColors()),
+        pointBorder,
+        () => seriesColor("lean", chartColors())
+      );
+      chart.update("none");
+    }
     charts.push(chart);
     return chart;
   }
@@ -2504,14 +2783,16 @@
     const roles = [];
     const datasets = (series || []).map((s) => {
       const byDate = Object.create(null);
+      const offByDate = Object.create(null);
       (s.points || []).forEach((p) => {
         byDate[p.x] = p.y;
+        if (p && p.offProtocol) offByDate[p.x] = true;
       });
       const role = s.role || "accent";
       roles.push(role);
       const color = seriesColor(role, colors);
       const realCount = (s.points || []).length;
-      return {
+      const dataset = {
         label: s.label,
         data: labels.map((d) => (byDate[d] == null ? null : byDate[d])),
         borderColor: color,
@@ -2526,6 +2807,14 @@
         pointBorderColor: pointBorder,
         pointBorderWidth: 2,
       };
+      markOffProtocolPoints(
+        dataset,
+        labels.map((d) => byDate[d] != null && !!offByDate[d]),
+        () => seriesColor(role, chartColors()),
+        pointBorder,
+        () => seriesColor(role, chartColors())
+      );
+      return dataset;
     });
     const allVals = [];
     datasets.forEach((ds) => {
@@ -2628,12 +2917,31 @@
         const role = roles[i] || "accent";
         const color = seriesColor(role, colors);
         ds.borderColor = color;
-        ds.pointBorderColor = pointBorder;
-        if (ds.$pointRoles) {
+        if (ds.$offProtocol) {
+          const fills = [];
+          const borders = [];
+          for (let p = 0; p < ds.data.length; p++) {
+            const pointColor = seriesColor(
+              ds.$pointRoles ? ds.$pointRoles[p] : role,
+              colors
+            );
+            if (ds.$offProtocol[p]) {
+              fills.push("transparent");
+              borders.push(fadeColor(pointColor, 0.45));
+            } else {
+              fills.push(pointColor);
+              borders.push(pointBorder);
+            }
+          }
+          ds.pointBackgroundColor = fills;
+          ds.pointBorderColor = borders;
+        } else if (ds.$pointRoles) {
+          ds.pointBorderColor = pointBorder;
           ds.pointBackgroundColor = ds.$pointRoles.map((pointRole) =>
             seriesColor(pointRole, colors)
           );
         } else {
+          ds.pointBorderColor = pointBorder;
           ds.pointBackgroundColor = color;
         }
         if (role === "smooth") {
@@ -2873,8 +3181,8 @@
       scoped.forEach((s) => {
         const ff = ffmiOf(s, height);
         const fm = fmiOf(s, height);
-        if (ff != null) ffmiPts.push({ x: s.date, y: ff });
-        if (fm != null) fmiPts.push({ x: s.date, y: fm });
+        if (ff != null) ffmiPts.push({ x: s.date, y: ff, offProtocol: isOffProtocol(s) });
+        if (fm != null) fmiPts.push({ x: s.date, y: fm, offProtocol: isOffProtocol(s) });
       });
     }
     const ffmiEmpty = height != null && !ffmiPts.length && !fmiPts.length;
@@ -2980,7 +3288,10 @@
     ordered.forEach((s) => {
       if (when && s.date >= when) placeSwitch();
       const li = document.createElement("li");
-      li.className = "timeline-item" + (s.partial ? " partial" : "");
+      li.className =
+        "timeline-item" +
+        (s.partial ? " partial" : "") +
+        (isOffProtocol(s) ? " off-protocol" : "");
 
       let body = "";
       if (s.partial && s.fatLossNote != null) {
@@ -3051,7 +3362,7 @@
         }</div>
         <div class="timeline-label">${escapeHtml(s.label || "Scan")}${
         s.partial ? '<span class="badge">Partial</span>' : ""
-      }<span class="timeline-device">${escapeHtml(
+      }${conditionsBadgeHtml(s)}<span class="timeline-device">${escapeHtml(
         deviceById(data, scanDeviceId(s)).label || scanDeviceId(s)
       )}</span></div>
         <div class="timeline-body">${body}</div>
@@ -3254,6 +3565,15 @@
         unit: "lb",
         digits: 1,
         lowerBetter: true,
+        noise: "weight",
+      },
+      {
+        key: "bf",
+        label: "Body fat",
+        unit: "%",
+        digits: 1,
+        lowerBetter: true,
+        noise: "bf",
       },
       {
         key: "fatMass",
@@ -3261,6 +3581,7 @@
         unit: "lb",
         digits: 1,
         lowerBetter: true,
+        noise: "fatMass",
       },
       {
         key: "lbm",
@@ -3268,6 +3589,15 @@
         unit: "lb",
         digits: 1,
         lowerBetter: false,
+        noise: "lean",
+      },
+      {
+        key: "muscleMass",
+        label: "Muscle mass",
+        unit: "lb",
+        digits: 1,
+        lowerBetter: false,
+        noise: "muscleMass",
       },
       {
         key: "visceral",
@@ -3275,9 +3605,11 @@
         unit: "",
         digits: 1,
         lowerBetter: true,
+        noise: "visceral",
       },
     ];
     const rows = [];
+    const noiseProfiles = [];
     specs.forEach((spec) => {
       const cur = metricValue(latest, spec.key);
       const prior = metricValue(prev, spec.key);
@@ -3288,6 +3620,9 @@
         eps: 0.05,
       });
       if (!info) return;
+      const profile = noiseProfile(scans, spec.noise);
+      const verdict = noiseVerdict(info.value, profile);
+      if (profile) noiseProfiles.push(profile);
       const unit = spec.unit ? " " + spec.unit : "";
       const from = fmt.num(prior, spec.digits);
       const to = fmt.num(cur, spec.digits);
@@ -3307,24 +3642,31 @@
           " → " +
           to +
           "</span>" +
+          noiseLabelHtml(verdict) +
           "</div>"
       );
     });
     if (!rows.length) return;
+    const noiseLine = noiseCaption(noiseProfiles);
     root.hidden = false;
     root.innerHTML =
       "<h3>What moved since the prior full scan</h3>" +
       '<p class="moved-dates">' +
       fmt.date(prev.date) +
+      conditionsBadgeHtml(prev) +
       " → " +
       fmt.date(latest.date) +
+      conditionsBadgeHtml(latest) +
       " · " +
       escapeHtml(device.label || "") +
       "</p>" +
       '<div class="moved-grid">' +
       rows.join("") +
       "</div>" +
-      '<p class="moved-caveat">BIA moves with hydration/timing — illustrative only.</p>';
+      '<p class="moved-caveat">BIA moves with hydration/timing — illustrative only.</p>' +
+      (noiseLine
+        ? '<p class="moved-noise">' + escapeHtml(noiseLine) + "</p>"
+        : "");
   }
 
   function renderScanTimeNote(data, latest) {
@@ -3787,7 +4129,7 @@
 
   /** Full scans from the same anchor smoothedWindowRate would pick. */
   function recentScanWindow(scans, windowDays) {
-    const full = datedFullScans(scans);
+    const full = datedFullScans(trendScans(scans));
     if (full.length < 2) return [];
     const latest = full[full.length - 1];
     const target = shiftIso(latest.date, -windowDays);
@@ -3813,7 +4155,7 @@
    */
   function localSmoothedRate(scansInWindow, key) {
     const pts = (scansInWindow || [])
-      .filter((s) => metricValue(s, key) != null)
+      .filter((s) => !isOffProtocol(s) && metricValue(s, key) != null)
       .map((s) => ({ x: s.date, y: metricValue(s, key) }));
     const smooth = ewmaSeries(pts);
     if (smooth.length < 2) return null;
@@ -3963,15 +4305,16 @@
   function renderGoalPace(data, t, root) {
     const device = viewDevice(data);
     const scans = scansOnDevice(data.scans || [], device.id);
+    const forPace = trendScans(scans);
     const goals = weightGoals(t);
-    const fullN = datedFullScans(scans).length;
-    const weightSmooth = smoothPointsFor(scans, "weight");
+    const fullN = datedFullScans(forPace).length;
+    const weightSmooth = smoothPointsFor(forPace, "weight");
     const recent = fullN >= 2 ? smoothedWindowRate(weightSmooth, TREND_WINDOW_DAYS) : null;
     const longer =
       fullN >= 2
         ? smoothedWindowRate(weightSmooth, LONG_TREND_WINDOW_DAYS, t.cutStart)
         : null;
-    const windowScans = recentScanWindow(scans, TREND_WINDOW_DAYS);
+    const windowScans = recentScanWindow(forPace, TREND_WINDOW_DAYS);
     const stallWeight = localSmoothedRate(windowScans, "weight");
     const stallFat = localSmoothedRate(windowScans, "fatMass");
     const stallReady =
@@ -3982,7 +4325,7 @@
       stallFat.count >= STALL_MIN_SCANS &&
       stallWeight.days >= STALL_MIN_DAYS &&
       stallFat.days >= STALL_MIN_DAYS;
-    const stall = stallReady ? stallNote(scans, longer) : null;
+    const stall = stallReady ? stallNote(forPace, longer) : null;
     if (!stall && !stallReady && !(goals.length && (recent || longer)) && !goals.length) {
       return null;
     }
@@ -4074,8 +4417,9 @@
     const t = getTargets(data);
     const device = viewDevice(data);
     const scans = scansOnDevice(data.scans || [], device.id);
-    const baseline = deviceBaseline(scans, device);
-    const latest = latestFullScan(scans);
+    const paceScans = trendScans(scans);
+    const baseline = deviceBaseline(paceScans, device);
+    const latest = latestFullScan(paceScans);
     root.innerHTML = "";
     const summaryBits = [];
 
@@ -4366,6 +4710,20 @@
     const b = findScan(data.scans, selB.value);
     body.innerHTML = "";
     const cross = a && b && scanDeviceId(a) !== scanDeviceId(b);
+    const compareConditions = document.getElementById("compareConditions");
+    if (compareConditions) {
+      const aBadge = conditionsBadgeHtml(a);
+      const bBadge = conditionsBadgeHtml(b);
+      if (!aBadge && !bBadge) {
+        compareConditions.hidden = true;
+        compareConditions.innerHTML = "";
+      } else {
+        compareConditions.hidden = false;
+        compareConditions.innerHTML =
+          (aBadge ? "<span>Scan A " + aBadge + "</span>" : "") +
+          (bBadge ? "<span>Scan B " + bBadge + "</span>" : "");
+      }
+    }
     const compareNote = document.getElementById("compareDeviceNote");
     if (compareNote) {
       compareNote.hidden = !cross;
@@ -4374,6 +4732,16 @@
         : "";
     }
     const tapeLabels = { "Waist (in)": true, "WHtR": true, "RFM %": true };
+    const noiseKeys = {
+      weight: "weight",
+      bf: "bf",
+      fatMass: "fatMass",
+      lbm: "lean",
+      fatFreeMass: "lean",
+      muscleMass: "muscleMass",
+      visceral: "visceral",
+    };
+    const noiseProfiles = [];
 
     const metrics = [
       { key: "weight", label: "Weight (lb)", digits: 1, lowerBetter: true },
@@ -4475,6 +4843,14 @@
           });
           tone = info ? info.tone : "neutral";
         }
+        let noiseHtml = "";
+        if (!cross && m.key && noiseKeys[m.key]) {
+          const deviceScans = scansOnDevice(data.scans || [], scanDeviceId(a));
+          const profile = noiseProfile(deviceScans, noiseKeys[m.key]);
+          const verdict = noiseVerdict(d, profile);
+          noiseHtml = noiseLabelHtml(verdict);
+          if (profile) noiseProfiles.push(profile);
+        }
         if (
           m.uncertainNote &&
           ((a && (a.labelUncertain || a.muscleMassApprox)) ||
@@ -4483,12 +4859,12 @@
           deltaCell = `<td class="na" title="Baseline muscle label uncertain — delta shown raw, not interpreted as gain/loss">${fmt.signed(
             d,
             dig
-          )} (uninterpreted)</td>`;
+          )} (uninterpreted)${noiseHtml}</td>`;
         } else {
           deltaCell = `<td class="delta-cell ${tone}">${fmt.signed(
             d,
             dig
-          )}</td>`;
+          )}${noiseHtml}</td>`;
         }
       }
 
@@ -4500,6 +4876,12 @@
       `;
       body.appendChild(tr);
     });
+    const noiseNote = document.getElementById("compareNoiseNote");
+    if (noiseNote) {
+      const caption = !cross ? noiseCaption(noiseProfiles) : "";
+      noiseNote.hidden = !caption;
+      noiseNote.textContent = caption;
+    }
   }
 
   function csvEscape(val) {
@@ -4573,6 +4955,9 @@
       "trunkFat",
       "trunkMusclePct",
       "trunkFatPct",
+      "conditionsFasted",
+      "conditionsOffProtocol",
+      "conditionsNote",
     ];
     const height = subjectHeightIn(data);
     const sex = subjectSex(data);
@@ -4588,6 +4973,21 @@
             if (k === "rfm") {
               const r = rfmOf(s, height, sex);
               return csvEscape(r == null ? null : Number(r).toFixed(1));
+            }
+            if (k === "conditionsFasted" || k === "conditionsOffProtocol") {
+              const field = k === "conditionsFasted" ? "fasted" : "offProtocol";
+              const recorded = s.conditions;
+              if (!recorded || recorded[field] == null) return "";
+              if (recorded[field] === true) return "true";
+              if (recorded[field] === false) return "false";
+              return "";
+            }
+            if (k === "conditionsNote") {
+              const note =
+                s.conditions && typeof s.conditions.note === "string"
+                  ? s.conditions.note
+                  : "";
+              return csvEscape(note);
             }
             return csvEscape(s[k]);
           })

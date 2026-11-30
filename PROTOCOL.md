@@ -12,7 +12,7 @@ This is a personal tracking protocol, not a prescription.
 6. **Weekly loss cap:** ≤1.0–1.5 lb/week average. Faster than that for 2+ weeks → add food, not more cardio.
 7. **Sleep:** CPAP every night.
 8. **Supplements:** Creatine 5 g, whey as needed for protein, omega-3, vitamin D (dose per clinician).
-9. **Scan cadence:** Same Fitdays+ protocol weekly or every 2 weeks. Compare averages, not single days.
+9. **Scan cadence:** Same scale, weekly or every 2 weeks. Compare averages, not single days. Saturday morning, after waking and the bathroom, before food or coffee. The clock was about 6:30 AM through 2026-11-27, and about 8:30–9:00 AM Eastern from 2026-11-28. When you know the conditions, log `scans[].conditions` on that day's object in `docs/data.json` (`fasted`, `offProtocol`, `note`). Leave the object out when you do not. Do not estimate it.
 10. **Waist / visceral:** Beat scale weight. Saturday morning, at the navel, after a relaxed exhale, record waist as `scans[].waistIn` (inches) on that day's scan in `docs/data.json`. Leave it out when it was not measured. Height is stored once as `meta.subject.heightIn` (67). The waist-to-height goal is `goals.targets.whtrTarget` (0.5). Target waist inches = height × that goal. Do not hardcode either number in the dashboard.
 11. **Labs with clinician:** Repeat A1c around 16–23 Dec. Do not treat the 23 Sep B/C ratio flag or CBC color bars as disease — clinician already signed those as normal.
 12. **Discard:** 140 lb device “ideal weight.”

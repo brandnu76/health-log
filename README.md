@@ -34,6 +34,19 @@ Log the Fitdays+ scan in `scans/` and on that day's object in `docs/data.json`. 
 - `goals.targets.whtrTarget` — waist-to-height goal (`0.5`). Target waist inches = height × this value.
 - `scans[].scanTime` — optional local time of the scan, 24-hour `HH:MM`. Leave it out when the time was not recorded. Logged times: 2026-10-17 `09:12`, 2026-10-24 `09:47`.
 - `goals.targets.scanTimeTarget` — target scan time (`06:30`). The dashboard notes when the latest scan is later than this, because BIA readings vary with time of day and hydration.
+- `scans[].conditions` — optional. Leave the whole object out when the conditions were not recorded. Do not guess, and do not change the measured numbers to explain a reading. The Saturday scan log should add this on the same day's object in `docs/data.json` when you know it.
+
+```json
+"conditions": { "fasted": false, "offProtocol": true, "note": "After breakfast" }
+```
+
+  - `fasted` — `true`, `false`, or `null` when unknown. Omit the key for the same meaning as `null`.
+  - `offProtocol` — `true` when this scan should not drive the trend (food, fluid, salt, time of day, or anything else off the morning protocol). `false` when it was on protocol. `null` or omitted when unknown. Only `true` drops the scan from the EWMA line and from Pace & ETA. The point stays on the chart, hollow and faded.
+  - `note` — short string. Omit it when there is nothing to add.
+
+The conditions check uses one window list in `docs/app.js` (`PROTOCOL_WINDOWS`), not `scanTimeTarget`. Through 2026-11-27 the window is 6:30 AM. From 2026-11-28 it is 8:30–9:00 AM. A scan with unknown conditions whose `scanTime` is more than 90 minutes outside that window shows "Check conditions". `offProtocol: true` shows "Off protocol". Neither badge is a warning color.
+
+Week-over-week changes for weight, body fat %, fat mass, lean / fat-free mass, muscle, and visceral are labeled "within typical scale noise" or "beyond typical noise". The band is the median absolute scan-to-scan change on that scale once it has at least 4 scans. Fitdays+ and the segmental scale are never mixed. With fewer than 4 scans the dashboard uses planning heuristics for consumer BIA (body fat 1.0 pt, fat and lean mass 1.5 lb, muscle mass 1.5 lb, weight 2.0 lb, visceral 1 level). Those are not device specs, and the caption says so.
 
 FFMI is the scan's `lbm` in kilograms divided by height in meters squared. FMI is `fatMass` in kilograms divided by height in meters squared. Both are BIA trends, not DEXA. Scans missing `lbm` (or `fatFreeMass` when `lbm` is absent) or `fatMass` are skipped and left blank.
 
