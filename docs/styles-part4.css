@@ -77,6 +77,67 @@
 }
 .chart-card-wide { grid-column: 1 / -1; }
 .chart-wrap-tall { height: 280px; }
+.limb-note {
+  margin: -0.35rem 0 0.7rem;
+  max-width: 46rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.limb-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.85rem 1rem;
+  align-items: stretch;
+  margin: 0 0 1rem;
+}
+.limb-layout:last-child { margin-bottom: 0; }
+@media (min-width: 720px) {
+  .limb-layout {
+    grid-template-columns: minmax(15rem, 20rem) minmax(0, 1fr);
+  }
+}
+.limb-subhead {
+  margin: 0.2rem 0 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.limb-readout {
+  align-content: start;
+  grid-template-columns: 1fr;
+}
+.limb-readout .metric-card { min-height: 0; height: 100%; }
+.symmetry-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.sym-row {
+  display: grid;
+  grid-template-columns: 2.6rem minmax(0, 1fr) auto;
+  gap: 0.35rem 0.45rem;
+  align-items: center;
+  margin-top: 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sym-track {
+  display: block;
+  height: 0.4rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-strong) 70%, transparent);
+  overflow: hidden;
+}
+.sym-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+#limbLeanEmpty { margin: 0; }
 @media (min-width: 640px) {
   .chart-wrap-tall { height: 320px; }
 }
@@ -911,6 +972,18 @@
   }
   section:has(#charts-heading) { break-before: page; page-break-before: always; }
   .chart-card-wide { grid-column: auto; }
+  #limbLeanCard { grid-column: 1 / -1 !important; }
+  .limb-note {
+    display: block !important;
+    margin: 0 0 0.3rem;
+    font-size: 0.68rem;
+    color: #374151;
+  }
+  .limb-layout {
+    grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr) !important;
+    gap: 0.35rem !important;
+    margin-bottom: 0.35rem;
+  }
   .chart-card .chart-band-note { display: none !important; }
   .segmental-block .chart-band-note {
     display: block !important;
