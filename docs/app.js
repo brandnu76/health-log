@@ -372,10 +372,32 @@
     return (scans || []).filter((s) => !isOffProtocol(s));
   }
 
+  /**
+   * Current window comes from goals.targets when the dated fields are set.
+   * Scans before scanTimeTargetFrom keep the earlier PROTOCOL_WINDOWS entry,
+   * so a later target does not relabel mornings logged under 06:30.
+   */
+  function resolveProtocolWindows() {
+    const targets = (appData && appData.goals && appData.goals.targets) || {};
+    const from = targets.scanTimeTargetFrom;
+    const start = parseClock(targets.scanTimeWindowStart);
+    const end = parseClock(targets.scanTimeTarget);
+    const fromOk = typeof from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(from);
+    if (!fromOk || !start || !end || start.minutes > end.minutes) return PROTOCOL_WINDOWS;
+    const prior = PROTOCOL_WINDOWS.filter(function (window) {
+      return window.before && window.before <= from;
+    });
+    const history = prior.length
+      ? prior
+      : [{ before: from, start: "06:30", end: "06:30" }];
+    return history.concat([{ from: from, start: start.text, end: end.text }]);
+  }
+
   function protocolWindowFor(iso) {
     if (!iso) return null;
-    for (let i = 0; i < PROTOCOL_WINDOWS.length; i++) {
-      const window = PROTOCOL_WINDOWS[i];
+    const windows = resolveProtocolWindows();
+    for (let i = 0; i < windows.length; i++) {
+      const window = windows[i];
       if (window.before && iso >= window.before) continue;
       if (window.from && iso < window.from) continue;
       const start = parseClock(window.start);
@@ -2267,6 +2289,7 @@
     renderBiaContext(data);
     renderWhatMoved(data);
     renderLossQuality(data);
+    renderPhases(data);
   }
 
   function seriesFor(scans, key) {
@@ -2281,8 +2304,9 @@
       }));
   }
 
-  function markerPixel(scale, labels, iso, area) {
+  function markerPixel(scale, labels, iso, area, bounds) {
     if (!scale || !area || !labels || !labels.length || !iso) return null;
+    const leadDays = bounds && bounds.leadDays != null ? bounds.leadDays : 21;
     for (let i = 0; i < labels.length; i++) {
       if (labels[i] === iso) return scale.getPixelForValue(i);
     }
@@ -2296,10 +2320,17 @@
       }
     }
     if (prev < 0 && next >= 0) {
-      if (daysBetween(iso, labels[next]) > 21) return null;
+      if (daysBetween(iso, labels[next]) > leadDays) return null;
       return scale.getPixelForValue(next);
     }
     if (prev >= 0 && next < 0) {
+      if (
+        bounds &&
+        bounds.trailDays != null &&
+        daysBetween(labels[prev], iso) > bounds.trailDays
+      ) {
+        return null;
+      }
       const last = scale.getPixelForValue(prev);
       const prevPx = prev > 0 ? scale.getPixelForValue(prev - 1) : last - 28;
       const step = Math.max(16, last - prevPx);
@@ -2313,34 +2344,194 @@
     return p0 + (p1 - p0) * t;
   }
 
+  function programPhases(data) {
+    const raw = data && data.program && data.program.phases;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (phase) {
+      return (
+        phase &&
+        typeof phase.start === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(phase.start) &&
+        (phase.name || phase.id)
+      );
+    });
+  }
+
+  function phaseShortName(phase) {
+    const name = String((phase && (phase.name || phase.id)) || "Phase").trim();
+    const cut = name.split("—")[0].split("–")[0].trim();
+    if (!cut) return "Phase";
+    if (cut.length <= 18) return cut;
+    return cut.slice(0, 17).trim() + "…";
+  }
+
+  function phaseChartMarkers(data) {
+    const markers = [];
+    programPhases(data).forEach(function (phase) {
+      const name = phaseShortName(phase);
+      markers.push({ date: phase.start, label: name, kind: "phase-start" });
+      if (typeof phase.end === "string" && phase.end) {
+        markers.push({ date: phase.end, label: name + " end", kind: "phase-end" });
+      }
+    });
+    return markers;
+  }
+
+  function chartEventMarkers(deviceMarker) {
+    const markers = [];
+    if (deviceMarker && deviceMarker.date) {
+      markers.push({
+        date: deviceMarker.date,
+        label: deviceMarker.label || "New scale",
+        kind: deviceMarker.kind || "device",
+      });
+    }
+    phaseChartMarkers(appData).forEach(function (marker) {
+      markers.push(marker);
+    });
+    return markers;
+  }
+
+  function markerStyle(kind, colors) {
+    if (kind === "phase-end") return { color: colors.text, dash: [2, 3] };
+    if (kind === "phase-start") return { color: colors.accent, dash: [5, 3] };
+    return { color: colors.caution, dash: [3, 3] };
+  }
+
+  function markerBounds(kind) {
+    if (kind === "phase-start" || kind === "phase-end") {
+      return { leadDays: 14, trailDays: 14 };
+    }
+    return null;
+  }
+
+  function drawEventMarkers(chart, markers) {
+    const labels = chart.data.labels || [];
+    const xScale = chart.scales.x;
+    const area = chart.chartArea;
+    if (!xScale || !area || !labels.length || !markers || !markers.length) return;
+    const colors = chartColors();
+    const bg = cssVar("--bg") || "#ffffff";
+    const narrow = area.right - area.left < 460;
+    const short = area.bottom - area.top < 140;
+    const compact = narrow || short;
+    const fontPx = compact ? 8 : 10;
+    const lineH = fontPx + 2;
+    const maxLanes = short ? 2 : 3;
+    const ctx = chart.ctx;
+    const drawn = [];
+    markers.forEach(function (marker) {
+      if (!marker || !marker.date) return;
+      const px = markerPixel(
+        xScale,
+        labels,
+        marker.date,
+        area,
+        markerBounds(marker.kind)
+      );
+      if (px == null || px < area.left || px > area.right) return;
+      drawn.push({ marker: marker, px: px });
+    });
+    if (!drawn.length) return;
+    drawn.sort(function (a, b) {
+      return a.px - b.px;
+    });
+    ctx.save();
+    drawn.forEach(function (item) {
+      const style = markerStyle(item.marker.kind, colors);
+      ctx.beginPath();
+      ctx.setLineDash(style.dash);
+      ctx.strokeStyle = style.color;
+      ctx.lineWidth = 1.25;
+      ctx.moveTo(item.px, area.top);
+      ctx.lineTo(item.px, area.bottom);
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    const groups = [];
+    drawn.forEach(function (item) {
+      const last = groups.length ? groups[groups.length - 1] : null;
+      if (last && item.px - last.anchor <= (compact ? 14 : 18)) {
+        last.items.push(item);
+        last.anchor = item.px;
+      } else {
+        groups.push({ anchor: item.px, items: [item] });
+      }
+    });
+    ctx.font = "600 " + fontPx + "px Inter, system-ui, sans-serif";
+    ctx.textBaseline = "alphabetic";
+    const placed = [];
+    groups.forEach(function (group) {
+      const lines = group.items.map(function (item) {
+        const label =
+          item.marker.kind === "device" && compact
+            ? "Scale"
+            : item.marker.label || "";
+        return { text: label, kind: item.marker.kind };
+      }).filter(function (line) {
+        return line.text;
+      });
+      if (!lines.length) return;
+      const width = Math.max.apply(
+        null,
+        lines.map(function (line) {
+          return ctx.measureText(line.text).width;
+        })
+      );
+      const nearRight = area.right - group.anchor < width + 8;
+      let x = nearRight ? group.anchor - 4 - width : group.anchor + 4;
+      x = Math.max(area.left, Math.min(x, area.right - width));
+      const blockH = lines.length * lineH;
+      let lane = 0;
+      let top = area.top + fontPx;
+      while (lane < maxLanes) {
+        top = area.top + fontPx + lane * (blockH + 1);
+        const bottom = top + (lines.length - 1) * lineH;
+        if (bottom > area.bottom - 2) break;
+        const hit = placed.some(function (box) {
+          const separated = x + width < box.left - 3 || x > box.right + 3;
+          const stacked = bottom < box.top || top - fontPx > box.bottom;
+          return !separated && !stacked;
+        });
+        if (!hit) break;
+        lane += 1;
+      }
+      const bottom = top + (lines.length - 1) * lineH;
+      if (lane >= maxLanes || bottom > area.bottom - 2) return;
+      ctx.textAlign = "left";
+      ctx.lineWidth = 3;
+      ctx.lineJoin = "round";
+      ctx.miterLimit = 2;
+      ctx.strokeStyle = bg;
+      lines.forEach(function (line, index) {
+        const y = top + index * lineH;
+        const style = markerStyle(line.kind, colors);
+        ctx.strokeText(line.text, x, y);
+        ctx.fillStyle = style.color;
+        ctx.fillText(line.text, x, y);
+      });
+      placed.push({
+        left: x,
+        right: x + width,
+        top: top - fontPx,
+        bottom: bottom,
+      });
+    });
+    ctx.restore();
+  }
+
   const deviceSwitchPlugin = {
     id: "deviceSwitch",
     afterDraw(chart) {
-      const cfg = chart.options.plugins && chart.options.plugins.deviceSwitch;
-      if (!cfg || !cfg.date) return;
-      const labels = chart.data.labels || [];
-      const xScale = chart.scales.x;
-      const area = chart.chartArea;
-      if (!xScale || !area || !labels.length) return;
-      const px = markerPixel(xScale, labels, cfg.date, area);
-      if (px == null || px < area.left || px > area.right) return;
-      const ctx = chart.ctx;
-      ctx.save();
-      ctx.beginPath();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = cfg.color || "#fbbf24";
-      ctx.lineWidth = 1.25;
-      ctx.moveTo(px, area.top);
-      ctx.lineTo(px, area.bottom);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.font = "600 10px Inter, system-ui, sans-serif";
-      ctx.fillStyle = cfg.color || "#fbbf24";
-      const text = cfg.label || "Scale switch";
-      const nearRight = area.right - px < 72;
-      ctx.textAlign = nearRight ? "right" : "left";
-      ctx.fillText(text, nearRight ? px - 4 : px + 4, area.top + 11);
-      ctx.restore();
+      const plugins = (chart.options && chart.options.plugins) || {};
+      const markers =
+        plugins.eventMarkers && plugins.eventMarkers.length
+          ? plugins.eventMarkers
+          : plugins.deviceSwitch && plugins.deviceSwitch.date
+            ? [plugins.deviceSwitch]
+            : null;
+      if (!markers) return;
+      drawEventMarkers(chart, markers);
     },
   };
 
@@ -2456,6 +2647,8 @@
       };
     }
     const marker = extra && extra.marker;
+    const eventMarkers = chartEventMarkers(marker);
+    if (eventMarkers.length) pluginsOpt.eventMarkers = eventMarkers;
     if (marker && marker.date) {
       pluginsOpt.deviceSwitch = {
         date: marker.date,
@@ -2570,7 +2763,7 @@
       },
       plugins: [refBandPlugin, deviceSwitchPlugin].filter((plugin) => {
         if (plugin === refBandPlugin) return !!refCfg;
-        return !!(marker && marker.date);
+        return eventMarkers.length > 0;
       }),
     });
     chart.$colorRoles = smoothValues ? ["accent", "smooth"] : ["accent"];
@@ -2620,8 +2813,10 @@
       weight: "600",
     };
 
+    const fatMarkers = chartEventMarkers(null);
     const chart = new Chart(canvas, {
       type: "line",
+      plugins: fatMarkers.length ? [deviceSwitchPlugin] : [],
       data: {
         labels,
         datasets: [
@@ -2690,6 +2885,7 @@
               },
             },
           },
+          eventMarkers: fatMarkers,
         },
         scales: {
           x: {
@@ -2824,8 +3020,10 @@
     });
     const ext = extentPad(allVals);
 
+    const multiMarkers = chartEventMarkers(null);
     const chart = new Chart(canvas, {
       type: "line",
+      plugins: multiMarkers.length ? [deviceSwitchPlugin] : [],
       data: { labels, datasets },
       options: {
         responsive: true,
@@ -2858,6 +3056,7 @@
               },
             },
           },
+          eventMarkers: multiMarkers,
         },
         scales: {
           x: {
@@ -2978,6 +3177,7 @@
   }
 
   function renderCharts(data) {
+    explainPhaseLines();
     charts.length = 0;
     [
       "chartWeight",
@@ -3016,11 +3216,13 @@
     const weightTrend =
       fullN < 2
         ? gap("A smoothed weight trend") +
-          " The line is every logged weight. The marker is the scale switch, not a measurement."
+          " The line is every logged weight. The marker is the scale switch, not a measurement." +
+          phaseLineNote()
         : trendRateNoteFrom(smoothPointsFor(scopedAll, "weight")) +
           " Smoothed on " +
           (device.label || "this scale") +
-          " only. The marker is the scale switch.";
+          " only. The marker is the scale switch." +
+          phaseLineNote();
     setChartEmpty("chartWeight", null);
     makeLineChart("chartWeight", weightPoints, "Weight (lb)", null, {
       smooth: fullN < 2 ? null : smoothPointsFor(scopedAll, "weight"),
@@ -3104,7 +3306,8 @@
         " Only logged waist readings are plotted." +
         (switchOn
           ? " Vertical line marks the scale switch on " + fmt.date(switchOn) + "."
-          : "")
+          : "") +
+        phaseLineNote()
     );
     setChartEmpty("chartWaist", null);
     makeLineChart(
@@ -3135,7 +3338,8 @@
         " Only logged waist readings are plotted." +
         (switchOn
           ? " Vertical line marks the scale switch on " + fmt.date(switchOn) + "."
-          : "")
+          : "") +
+        phaseLineNote()
     );
     setChartEmpty("chartWhtr", null);
     makeLineChart(
@@ -3170,7 +3374,8 @@
       "chartRfmNote",
       rfmLead +
         rfmBase +
-        (switchOn ? " Vertical line marks the scale switch on " + fmt.date(switchOn) + "." : "")
+        (switchOn ? " Vertical line marks the scale switch on " + fmt.date(switchOn) + "." : "") +
+        phaseLineNote()
     );
     setChartEmpty("chartRfm", null);
     makeLineChart("chartRfm", rfmPts, "RFM %", null, { digits: 1, marker: marker });
@@ -3218,7 +3423,8 @@
       "chartWeight",
       seriesSummary(seriesFor(ranged, "weight"), "Weight in pounds", 1) +
         " " +
-        weightTrend
+        weightTrend +
+        phaseSummaryClause(data)
     );
     const scopedOrGap = (key, label, digits) => {
       const points = seriesFor(scoped, key);
@@ -3669,22 +3875,316 @@
         : "");
   }
 
+  function clockFromMinutes(mins) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+  }
+
   function renderScanTimeNote(data, latest) {
     const el = document.getElementById("scanTimeNote");
     if (!el) return;
     el.hidden = true;
     el.textContent = "";
     const clock = parseClock(latest && latest.scanTime);
-    const targets = (data && data.goals && data.goals.targets) || {};
-    const target = parseClock(targets.scanTimeTarget);
-    if (!clock || !target || clock.minutes <= target.minutes) return;
+    const window = protocolWindowFor(latest && latest.date);
+    if (!clock || !window) return;
+    const startText = clockFromMinutes(window.start);
+    const endText = clockFromMinutes(window.end);
+    const point = window.start === window.end;
+    const label = point ? startText : startText + "–" + endText;
+    let relation = "";
+    if (point) {
+      if (clock.minutes <= window.end) return;
+      relation = "after the " + label + " target";
+    } else if (clock.minutes > window.end) {
+      relation = "after the " + label + " window";
+    } else if (clock.minutes < window.start) {
+      relation = "before the " + label + " window";
+    } else {
+      return;
+    }
     el.hidden = false;
     el.textContent =
       "Latest scan was at " +
       clock.text +
-      ", after the " +
-      target.text +
-      " target. BIA readings vary with time of day and hydration, so compare like-for-like.";
+      ", " +
+      relation +
+      ". BIA readings vary with time of day and hydration, so compare like-for-like.";
+  }
+
+  function isoToday() {
+    const d = new Date();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return d.getFullYear() + "-" + m + "-" + day;
+  }
+
+  function inclusiveSpan(start, end) {
+    if (!start || !end || end < start) return null;
+    return daysBetween(start, end) + 1;
+  }
+
+  function phaseState(phase, today) {
+    if (phase.start && today < phase.start) return "upcoming";
+    if (phase.end && today > phase.end) return "completed";
+    return "active";
+  }
+
+  function phasesForCard(data, today) {
+    const phases = programPhases(data)
+      .slice()
+      .sort(function (a, b) {
+        return a.start < b.start ? -1 : a.start > b.start ? 1 : 0;
+      });
+    const active = phases.filter(function (phase) {
+      return phaseState(phase, today) === "active";
+    });
+    const done = phases.filter(function (phase) {
+      return phaseState(phase, today) === "completed";
+    });
+    const shown = [];
+    if (active.length) shown.push(active[active.length - 1]);
+    if (done.length) shown.push(done[done.length - 1]);
+    return shown;
+  }
+
+  function phaseFullScans(scans, phase) {
+    return fullScans(scans)
+      .filter(function (scan) {
+        if (!scan || !scan.date || scan.date < phase.start) return false;
+        if (phase.end && scan.date > phase.end) return false;
+        return true;
+      })
+      .sort(function (a, b) {
+        return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+      });
+  }
+
+  function phaseDayLine(phase, today) {
+    const state = phaseState(phase, today);
+    const plannedEnd = phase.plannedEnd || phase.end || "";
+    const asOf =
+      state === "completed" && phase.end
+        ? phase.end
+        : today < phase.start
+          ? phase.start
+          : today;
+    const dayN = inclusiveSpan(phase.start, asOf);
+    const planned = plannedEnd ? inclusiveSpan(phase.start, plannedEnd) : null;
+    const ofPlanned = planned ? " of " + planned : "";
+    let lead;
+    if (state === "completed") lead = "Ended day " + dayN + ofPlanned;
+    else if (state === "upcoming") lead = "Starts " + fmt.date(phase.start);
+    else if (plannedEnd && !phase.end && today > plannedEnd) {
+      lead = "Day " + dayN + ofPlanned + " · past the planned end";
+    } else lead = "Day " + (dayN == null ? "—" : dayN) + ofPlanned;
+    const rangeEnd = phase.end || plannedEnd;
+    const when =
+      fmt.date(phase.start) + (rangeEnd ? " – " + fmt.date(rangeEnd) : "");
+    const plannedNote =
+      phase.end && phase.plannedEnd && phase.plannedEnd !== phase.end
+        ? " · planned through " + fmt.date(phase.plannedEnd)
+        : "";
+    return lead + " · " + when + plannedNote;
+  }
+
+  function nextPhaseCheckpoint(phase, today) {
+    if (phaseState(phase, today) !== "active") return null;
+    const list = Array.isArray(phase.checkpoints) ? phase.checkpoints : [];
+    const upcoming = list
+      .filter(function (cp) {
+        return cp && typeof cp.date === "string" && cp.date >= today;
+      })
+      .sort(function (a, b) {
+        return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+      });
+    return upcoming.length ? upcoming[0] : null;
+  }
+
+  function phaseDeltaRows(baseline, latest, deviceScans) {
+    const specs = [
+      { key: "weight", label: "Weight", unit: "lb", digits: 1, lowerBetter: true, noise: "weight" },
+      { key: "bf", label: "Body fat", unit: "%", digits: 1, lowerBetter: true, noise: "bf" },
+      { key: "fatMass", label: "Fat mass", unit: "lb", digits: 1, lowerBetter: true, noise: "fatMass" },
+      { key: "lbm", label: "Lean", unit: "lb", digits: 1, lowerBetter: false, noise: "lean" },
+      { key: "muscleMass", label: "Muscle", unit: "lb", digits: 1, lowerBetter: false, noise: "muscleMass" },
+      { key: "visceral", label: "Visceral", unit: "", digits: 1, lowerBetter: true, noise: "visceral" },
+      { key: "waistIn", label: "Waist", unit: "in", digits: 2, lowerBetter: true, noise: null },
+    ];
+    const rows = [];
+    const profiles = [];
+    specs.forEach(function (spec) {
+      const cur = metricValue(latest, spec.key);
+      const prior = metricValue(baseline, spec.key);
+      if (cur == null || prior == null) return;
+      const info = deltaInfo(cur, prior, {
+        lowerBetter: spec.lowerBetter,
+        digits: spec.digits,
+        eps: spec.key === "waistIn" ? 0.05 : 0.05,
+      });
+      if (!info) return;
+      let noiseHtml = "";
+      if (spec.noise) {
+        const profile = noiseProfile(deviceScans, spec.noise);
+        const verdict = noiseVerdict(info.value, profile);
+        noiseHtml = noiseLabelHtml(verdict);
+        if (profile) profiles.push(profile);
+      }
+      const unit = spec.unit ? " " + spec.unit : "";
+      const digits = spec.key === "waistIn" ? 2 : spec.digits;
+      rows.push(
+        '<div class="moved-item">' +
+          '<span class="mlabel">' +
+          escapeHtml(spec.label) +
+          "</span>" +
+          '<span class="mvalue delta ' +
+          info.tone +
+          '">' +
+          info.text +
+          unit +
+          "</span>" +
+          '<span class="mdetail">' +
+          (spec.key === "waistIn" ? fmt.flex(prior, 2) : fmt.num(prior, digits)) +
+          " → " +
+          (spec.key === "waistIn" ? fmt.flex(cur, 2) : fmt.num(cur, digits)) +
+          "</span>" +
+          noiseHtml +
+          "</div>"
+      );
+    });
+    return { rows: rows, profiles: profiles };
+  }
+
+  function phaseCardHtml(phase, deviceScans, device, today) {
+    const state = phaseState(phase, today);
+    const status = state === "completed" ? "Completed" : state === "upcoming" ? "Upcoming" : "Active";
+    const checkpoint = nextPhaseCheckpoint(phase, today);
+    const checkpointLine = checkpoint
+      ? "Next checkpoint " +
+        fmt.date(checkpoint.date) +
+        (checkpoint.label ? " · " + checkpoint.label : "")
+      : state === "active"
+        ? "No checkpoint left on this phase."
+        : "";
+    const note =
+      typeof phase.note === "string" && phase.note.trim() ? phase.note.trim() : "";
+    const rows = phaseFullScans(deviceScans, phase);
+    const baseline = rows.length ? rows[0] : null;
+    const latest = rows.length ? rows[rows.length - 1] : null;
+    let body;
+    if (!baseline) {
+      body =
+        '<p class="phase-baseline">No full scan on ' +
+        escapeHtml(device.label || "this scale") +
+        " in this phase. Body composition is not compared across scales.</p>";
+    } else if (!latest || latest.id === baseline.id) {
+      body =
+        '<p class="phase-baseline">Baseline logged — no change yet.</p>' +
+        '<p class="phase-compare">First full scan on this scale in the phase: ' +
+        fmt.date(baseline.date) +
+        ".</p>";
+    } else {
+      const deltas = phaseDeltaRows(baseline, latest, deviceScans);
+      const noiseLine = noiseCaption(deltas.profiles);
+      body =
+        '<p class="phase-compare">' +
+        fmt.date(baseline.date) +
+        " → " +
+        fmt.date(latest.date) +
+        " · " +
+        escapeHtml(device.label || "") +
+        ". First full scan on or after the start, through the last full scan in the phase.</p>" +
+        (deltas.rows.length
+          ? '<div class="moved-grid">' + deltas.rows.join("") + "</div>"
+          : '<p class="phase-baseline">Those scans do not share weight, fat, lean, or waist.</p>') +
+        '<p class="moved-caveat">Same scale only. BIA moves with hydration and timing.</p>' +
+        (noiseLine ? '<p class="moved-noise">' + escapeHtml(noiseLine) + "</p>" : "");
+    }
+    return (
+      '<article class="card card-pad phase-card">' +
+      "<h3>" +
+      escapeHtml(phase.name || phase.id || "Phase") +
+      '<span class="phase-status">' +
+      status +
+      "</span></h3>" +
+      '<p class="phase-when">' +
+      escapeHtml(phaseDayLine(phase, today)) +
+      "</p>" +
+      (checkpointLine
+        ? '<p class="phase-next">' + escapeHtml(checkpointLine) + "</p>"
+        : "") +
+      (note ? '<p class="phase-note">' + escapeHtml(note) + "</p>" : "") +
+      body +
+      "</article>"
+    );
+  }
+
+  function phasesHost() {
+    let section = document.getElementById("phasesSection");
+    if (section) return section;
+    section = document.createElement("section");
+    section.id = "phasesSection";
+    section.className = "section";
+    section.setAttribute("aria-labelledby", "phases-heading");
+    const anchor = document.getElementById("lossQualitySection");
+    if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(section, anchor);
+    else {
+      const main = document.getElementById("main");
+      if (!main) return null;
+      main.appendChild(section);
+    }
+    return section;
+  }
+
+  function renderPhases(data) {
+    const section = phasesHost();
+    if (!section) return;
+    if (!programPhases(data).length) {
+      section.hidden = true;
+      section.innerHTML = "";
+      return;
+    }
+    const today = isoToday();
+    const device = viewDevice(data);
+    const scans = scansOnDevice((data && data.scans) || [], device.id);
+    const cards = phasesForCard(data, today)
+      .map(function (phase) {
+        return phaseCardHtml(phase, scans, device, today);
+      })
+      .join("");
+    section.hidden = false;
+    section.innerHTML =
+      '<div class="section-head"><h2 id="phases-heading">Phases & experiments</h2>' +
+      '<span class="meta">Same scale only · full scans</span></div>' +
+      '<div class="phases-list" id="phasesPanel">' +
+      cards +
+      "</div>";
+  }
+
+  function phaseLineNote() {
+    if (!phaseChartMarkers(appData).length) return "";
+    return " Teal lines mark a phase start. A lighter dashed line marks a phase end.";
+  }
+
+  function phaseSummaryClause(data) {
+    const phases = programPhases(data);
+    if (!phases.length) return "";
+    const bits = phases.map(function (phase) {
+      let text = (phase.name || "Phase") + " starts " + fmt.date(phase.start);
+      if (phase.end) text += " and ends " + fmt.date(phase.end);
+      return text;
+    });
+    return " Phase boundaries: " + bits.join(". ") + ".";
+  }
+
+  function explainPhaseLines() {
+    const el = document.getElementById("trendMethodNote");
+    if (!el || !phaseChartMarkers(appData).length) return;
+    if (el.textContent.indexOf("Teal lines mark") !== -1) return;
+    el.textContent =
+      el.textContent.trim() +
+      " Teal lines mark a phase start. A lighter dashed line marks a phase end.";
   }
 
   function lossDeltaItem(label, delta, start, end, unit, caution) {
