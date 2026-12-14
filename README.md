@@ -33,7 +33,7 @@ Log the Fitdays+ scan in `scans/` and on that day's object in `docs/data.json`. 
 - `meta.subject.heightIn` — standing height in inches (`67`). One fact for the subject, not copied onto each scan. Waist-to-height ratio, FFMI, and FMI all use it.
 - `goals.targets.whtrTarget` — waist-to-height goal (`0.5`). Target waist inches = height × this value.
 - `scans[].scanTime` — optional local time of the scan, 24-hour `HH:MM`. Leave it out when the time was not recorded. Logged times: 2026-10-17 `09:12`, 2026-10-24 `09:47`.
-- `goals.targets.scanTimeTarget` — target scan time (`06:30`). The dashboard notes when the latest scan is later than this, because BIA readings vary with time of day and hydration.
+- `goals.targets.scanTimeTarget` — end of the current scan window (`09:00`). `scanTimeWindowStart` is the start (`08:30`). `scanTimeTargetFrom` (`2026-11-28`) is the first date that window applies. The dashboard notes when the latest scan on the selected scale falls outside the window for that scan's date. Scans before `scanTimeTargetFrom` are still compared with the earlier 06:30 target, so they are not relabeled against 08:30–09:00.
 - `scans[].conditions` — optional. Leave the whole object out when the conditions were not recorded. Do not guess, and do not change the measured numbers to explain a reading. The Saturday scan log should add this on the same day's object in `docs/data.json` when you know it.
 
 ```json
@@ -44,7 +44,15 @@ Log the Fitdays+ scan in `scans/` and on that day's object in `docs/data.json`. 
   - `offProtocol` — `true` when this scan should not drive the trend (food, fluid, salt, time of day, or anything else off the morning protocol). `false` when it was on protocol. `null` or omitted when unknown. Only `true` drops the scan from the EWMA line and from Pace & ETA. The point stays on the chart, hollow and faded.
   - `note` — short string. Omit it when there is nothing to add.
 
-The conditions check uses one window list in `docs/app.js` (`PROTOCOL_WINDOWS`), not `scanTimeTarget`. Through 2026-11-27 the window is 6:30 AM. From 2026-11-28 it is 8:30–9:00 AM. A scan with unknown conditions whose `scanTime` is more than 90 minutes outside that window shows "Check conditions". `offProtocol: true` shows "Off protocol". Neither badge is a warning color.
+The conditions check uses the same dated windows. Through 2026-11-27 the window is 6:30 AM. From 2026-11-28 it is 8:30–9:00 AM, read from `scanTimeWindowStart` and `scanTimeTarget` when `scanTimeTargetFrom` is set. A scan with unknown conditions whose `scanTime` is more than 90 minutes outside that scan's window shows "Check conditions". `offProtocol: true` shows "Off protocol". Neither badge is a warning color.
+
+### Phases in `program.phases`
+
+Optional list on `program`. Dates only. Do not put scan numbers here, and do not remove the array when appending a Saturday scan.
+
+Each phase: `id`, `name`, `start`, `end` (`null` while it is open), optional `plannedEnd`, optional `checkpoints` (`date`, `label`), optional `note`.
+
+The dashboard marks each start, and each end, on the trend charts, and keeps the scale-switch line. The Phases & experiments card compares the first full scan on the selected scale on or after the start with the last full scan inside the phase. It does not mix Fitdays+ with the segmental scale. Block 2 — Lean Build is logged as 2026-11-23 through 2026-12-11 (planned through 2027-01-01). That end date is inferred because the EMS experiment replaced lifting from the 2026-12-12 baseline; confirm it. EMS-only runs 2026-12-12 through a planned end of 2027-02-06, with a midpoint retest on 2027-01-09.
 
 Week-over-week changes for weight, body fat %, fat mass, lean / fat-free mass, muscle, and visceral are labeled "within typical scale noise" or "beyond typical noise". The band is the median absolute scan-to-scan change on that scale once it has at least 4 scans. Fitdays+ and the segmental scale are never mixed. With fewer than 4 scans the dashboard uses planning heuristics for consumer BIA (body fat 1.0 pt, fat and lean mass 1.5 lb, muscle mass 1.5 lb, weight 2.0 lb, visceral 1 level). Those are not device specs, and the caption says so.
 
