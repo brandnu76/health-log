@@ -1,0 +1,50 @@
+{
+  "_about": "EMS session log for the workout tracker (docs/workouts/). Add one object to sessions per EMS session. Keep dates YYYY-MM-DD. mode is 1-12 (1-3 tone, 4-6 build, 7-9 power, 10-12 recovery). levels is the finishing intensity per area, 1-19. Leave out anything not recorded; never estimate.",
+  "experiment": {
+    "name": "8-week EMS-only experiment",
+    "device": "Apeborn NextGen Ultra",
+    "start": "2026-12-14",
+    "midpoint": "2027-01-09",
+    "end": "2027-02-06",
+    "sessionsPerWeek": 4,
+    "schedule": "Mon/Tue/Thu/Fri. Alternate legs (quads or hamstrings, plus calves) with core + arms (abs belt, plus biceps or triceps).",
+    "modePlan": "Weeks 1-2: modes 1-3. Weeks 3-6: modes 4-6. Weeks 7-8: modes 7-9 if the build modes feel easy. Modes 10-12 are recovery only and do not count as training."
+  },
+  "modes": [
+    {
+      "from": 1,
+      "to": 3,
+      "name": "Tone"
+    },
+    {
+      "from": 4,
+      "to": 6,
+      "name": "Build"
+    },
+    {
+      "from": 7,
+      "to": 9,
+      "name": "Power"
+    },
+    {
+      "from": 10,
+      "to": 12,
+      "name": "Recovery"
+    }
+  ],
+  "maxLevel": 19,
+  "sessions": [
+    {
+      "date": "2026-12-14",
+      "minutes": 20,
+      "mode": 1,
+      "levels": {
+        "arms": 1,
+        "thighs": 1,
+        "calves": 1,
+        "stomach": 2
+      },
+      "note": "Session 1, Day 1. First-use session across arms, thighs, calves and stomach."
+    }
+  ]
+}
