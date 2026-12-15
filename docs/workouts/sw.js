@@ -1,10 +1,12 @@
-const CACHE = "workouts-v3";
+const CACHE = "workouts-v4";
 const PRECACHE = [
   "./",
   "./index.html",
   "./app.js",
   "./styles.css",
   "./program.json",
+  "./ems.js",
+  "./ems.json",
   "./manifest.webmanifest",
   "./icon.svg"
 ];
@@ -37,7 +39,7 @@ self.addEventListener("fetch", function (event) {
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  var isProgram = url.pathname.endsWith("/program.json");
+  var isProgram = url.pathname.endsWith("/program.json") || url.pathname.endsWith("/ems.json");
   event.respondWith(
     caches.match(req).then(function (cached) {
       var fetched = fetch(req).then(function (res) {

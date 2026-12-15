@@ -13,6 +13,8 @@
   var uiDate = nyTodayISO();
   var active = null;
   var currentView = "today";
+  // Other tabs (e.g. EMS, see ems.js) own their own hash and view.
+  var OTHER_TABS = ["ems"];
   var finishNote = "";
   var finishNoteFor = "";
   var restTimer = null;
@@ -854,7 +856,7 @@
     var today = document.getElementById("viewToday");
     var history = document.getElementById("viewHistory");
     var settings = document.getElementById("viewSettings");
-    if (today) today.hidden = name !== "today";
+    if (today) today.hidden = name !== "today" || OTHER_TABS.indexOf(name) !== -1;
     if (history) history.hidden = name !== "history";
     if (settings) settings.hidden = name !== "settings";
     setTab("tabToday", name === "today");
@@ -863,6 +865,7 @@
     if (name === "today") renderToday();
     if (name === "history") renderHistory();
     if (name === "settings") renderSettings();
+    if (OTHER_TABS.indexOf(name) !== -1) return;
     var next = name === "today" ? "" : "#" + name;
     if ((location.hash || "") !== next) {
       if (name === "today") historyReplace("");
@@ -886,6 +889,7 @@
   function viewFromHash() {
     var h = (location.hash || "").replace("#", "");
     if (h === "history" || h === "settings") return h;
+    if (OTHER_TABS.indexOf(h) !== -1) return h;
     return "today";
   }
 
@@ -1357,6 +1361,7 @@
     });
     window.addEventListener("hashchange", function () {
       var name = viewFromHash();
+      if (OTHER_TABS.indexOf(name) !== -1) { currentView = name; return; }
       if (name !== currentView) showView(name);
     });
     window.addEventListener("beforeinstallprompt", function (e) {
