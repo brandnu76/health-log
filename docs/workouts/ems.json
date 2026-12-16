@@ -48,6 +48,7 @@
     },
     {
       "date": "2026-12-15",
+      "minutes": 20,
       "mode": 3,
       "levels": {
         "biceps": 3,
