@@ -45,6 +45,17 @@
         "stomach": 2
       },
       "note": "Session 1, Day 1. First-use session across arms, thighs, calves and stomach."
+    },
+    {
+      "date": "2026-12-15",
+      "minutes": 20,
+      "mode": 3,
+      "levels": {
+        "biceps": 3,
+        "stomach": 18,
+        "thighs": 12,
+        "calves": 8
+      }
     }
   ]
 }
