@@ -497,6 +497,7 @@
   function noiseUnit(metric) {
     if (metric === "bf") return " pt";
     if (metric === "visceral") return "";
+    if (metric === "limbLeanIndex") return " kg/m²";
     return " lb";
   }
 
@@ -518,6 +519,34 @@
       verdict.text +
       "</span>"
     );
+  }
+
+  /**
+   * Own-history noise for a derived series. Same rule as noiseProfile:
+   * median absolute consecutive change, and only once there are at least
+   * NOISE_MIN_SCANS values. No planning heuristic — a made-up band would
+   * not be a logged number.
+   */
+  function historyNoiseProfile(metric, values) {
+    const nums = (values || [])
+      .filter(function (v) {
+        return v != null && Number.isFinite(Number(v));
+      })
+      .map(Number);
+    if (nums.length < NOISE_MIN_SCANS) return null;
+    const diffs = [];
+    for (let i = 1; i < nums.length; i++) {
+      diffs.push(Math.abs(nums[i] - nums[i - 1]));
+    }
+    const band = medianNumber(diffs);
+    if (band == null || !Number.isFinite(band)) return null;
+    return {
+      metric: metric,
+      band: band,
+      source: "history",
+      scans: nums.length,
+      pairs: diffs.length,
+    };
   }
 
   function noiseCaption(profiles) {
@@ -636,7 +665,9 @@
     );
   }
 
-  function trendRateNoteFrom(smooth) {
+  function trendRateNoteFrom(smooth, unit, digits) {
+    const per = unit || "lb";
+    const places = digits == null ? 2 : digits;
     if (!smooth || smooth.length < 2) {
       return "Not enough full scans for a smoothed trend. Partial scans are skipped.";
     }
@@ -646,8 +677,10 @@
     }
     return (
       "Trend rate " +
-      fmt.signed(rate.perWeek, 2) +
-      " lb/week from the smoothed series (" +
+      fmt.signed(rate.perWeek, places) +
+      " " +
+      per +
+      "/week from the smoothed series (" +
       fmt.date(rate.from.x) +
       " → " +
       fmt.date(rate.to.x) +
@@ -1933,9 +1966,366 @@
     return info && info.text ? info.text : "—";
   }
 
+  function scansByDate(scans) {
+    return (scans || []).slice().sort(function (a, b) {
+      if (!a || !b) return 0;
+      if (a.date < b.date) return -1;
+      if (a.date > b.date) return 1;
+      return 0;
+    });
+  }
+
+  /** Arm plus leg muscle, pounds. Null when any of the four fields is missing. */
+  function limbMuscleLb(scan) {
+    const arms = sumMuscle(scan, ARM_MUSCLE_KEYS);
+    const legs = sumMuscle(scan, LEG_MUSCLE_KEYS);
+    if (arms == null || legs == null) return null;
+    return arms + legs;
+  }
+
+  /**
+   * Limb lean index, kg/m². Same pound-to-kg and inch-to-meter constants as FFMI.
+   * (left arm + right arm + left leg + right leg muscle) / height².
+   * Segmental scale only. A BIA trend, not a DEXA ALMI.
+   */
+  function limbLeanIndexOf(scan, heightIn) {
+    return kgPerM2(limbMuscleLb(scan), heightIn);
+  }
+
+  function limbScans(data) {
+    return scansByDate(segmentalScans(data)).filter(function (s) {
+      return limbMuscleLb(s) != null;
+    });
+  }
+
+  function symmetryPhrase(left, right) {
+    const pct = differencePct(left, right);
+    if (pct == null) return "Not on this scan";
+    if (left === right) return "0% difference · sides match";
+    const side = left > right ? "left reads higher" : "right reads higher";
+    return fmt.num(pct, 1) + "% difference · " + side;
+  }
+
+  function symBars(left, right) {
+    if (left == null || right == null) return "";
+    const max = Math.max(left, right);
+    if (!(max > 0)) return "";
+    function row(label, value) {
+      const width = Math.max(0, Math.min(100, (value / max) * 100));
+      return (
+        '<div class="sym-row"><span>' +
+        escapeHtml(label) +
+        '</span><span class="sym-track" aria-hidden="true"><span class="sym-fill" style="width:' +
+        width.toFixed(1) +
+        '%"></span></span><span>' +
+        escapeHtml(fmt.num(value, 1) + " lb") +
+        "</span></div>"
+      );
+    }
+    return row("Left", left) + row("Right", right);
+  }
+
+  function symmetryItem(label, latest, first, leftKey, rightKey) {
+    const left = numericField(latest, leftKey);
+    const right = numericField(latest, rightKey);
+    if (left == null && right == null) {
+      return (
+        '<div class="extra-item" role="listitem"><span class="elabel">' +
+        escapeHtml(label) +
+        '</span><span class="eval">Not on this scan</span></div>'
+      );
+    }
+    let sub = "";
+    if (first && latest && first.id !== latest.id) {
+      const now = differencePct(left, right);
+      const then = differencePct(
+        numericField(first, leftKey),
+        numericField(first, rightKey)
+      );
+      if (now != null && then != null) {
+        const text = fmt.signed(now - then, 1);
+        if (text != null) {
+          sub =
+            '<span class="balance-sub">' +
+            text +
+            " pp vs first segmental scan (" +
+            escapeHtml(fmt.date(first.date)) +
+            ")</span>";
+        }
+      }
+    }
+    return (
+      '<div class="extra-item" role="listitem"><span class="elabel">' +
+      escapeHtml(label) +
+      '</span><span class="eval">' +
+      escapeHtml(symmetryPhrase(left, right)) +
+      "</span>" +
+      symBars(left, right) +
+      sub +
+      "</div>"
+    );
+  }
+
+  function limbIndexPoint(scan, heightIn) {
+    const y = limbLeanIndexOf(scan, heightIn);
+    if (y == null) return null;
+    return { x: scan.date, y: y, offProtocol: isOffProtocol(scan) };
+  }
+
+  function symmetryPoint(scan, leftKey, rightKey) {
+    const y = differencePct(
+      numericField(scan, leftKey),
+      numericField(scan, rightKey)
+    );
+    if (y == null) return null;
+    return { x: scan.date, y: y, offProtocol: isOffProtocol(scan) };
+  }
+
+  /**
+   * Limb lean index and left/right symmetry.
+   * Plotted scans are segmental only. Fitdays+ and scans missing a limb
+   * field get an empty state instead of a mixed or partial series.
+   * The device switch is what keeps the two scales apart, so this chart
+   * does not draw a switch marker inside the segmental series.
+   */
+  function renderLimbLean(data) {
+    const emptyEl = document.getElementById("limbLeanEmpty");
+    const body = document.getElementById("limbLeanBody");
+    if (!emptyEl || !body || !data) return;
+    dropChart("chartLimbLean");
+    dropChart("chartLimbSymmetry");
+
+    function showEmpty(message) {
+      body.hidden = true;
+      emptyEl.hidden = false;
+      emptyEl.textContent = message;
+      const readout = document.getElementById("limbLeanReadout");
+      const symmetry = document.getElementById("limbSymmetryReadout");
+      if (readout) readout.innerHTML = "";
+      if (symmetry) symmetry.innerHTML = "";
+      setChartEmpty("chartLimbLean", null);
+      setChartEmpty("chartLimbSymmetry", null);
+      setTrendNote("chartLimbTrend", "");
+    }
+
+    const device = viewDevice(data);
+    if (!device || device.id !== "segmental") {
+      const name = (device && device.label) || "This scale";
+      showEmpty(
+        name +
+          " does not record left and right arm and leg muscle. Limb lean index and symmetry use the segmental scale only."
+      );
+      return;
+    }
+
+    const limbAll = limbScans(data);
+    if (!limbAll.length) {
+      showEmpty(
+        "No segmental scan has left and right arm and leg muscle. Scans missing those fields are left blank."
+      );
+      return;
+    }
+
+    body.hidden = false;
+    emptyEl.hidden = true;
+    emptyEl.textContent = "";
+
+    const height = subjectHeightIn(data);
+    const latest = latestScan(limbAll);
+    const first = earliestScan(limbAll);
+    const prior = priorScan(limbAll, latest);
+    const readout = document.getElementById("limbLeanReadout");
+    if (readout) {
+      readout.innerHTML = "";
+      const latestIdx = limbLeanIndexOf(latest, height);
+      const firstIdx = first ? limbLeanIndexOf(first, height) : null;
+      const priorIdx = prior ? limbLeanIndexOf(prior, height) : null;
+      if (latestIdx == null) {
+        const why =
+          height == null
+            ? "Height not logged"
+            : "Limb muscle not on the latest segmental scan";
+        appendMetricCard(readout, {
+          label: "Latest",
+          empty: true,
+          title:
+            "Arm and leg muscle in kilograms divided by height in meters squared.",
+          valueHtml: "Not measured",
+          deltaHtml:
+            '<span class="delta neutral">' + escapeHtml(why) + "</span>",
+        });
+      } else {
+        const noiseValues = limbAll
+          .filter(function (s) {
+            return s && !s.partial;
+          })
+          .map(function (s) {
+            return limbLeanIndexOf(s, height);
+          });
+        const profile = historyNoiseProfile("limbLeanIndex", noiseValues);
+        const sameAnchor = prior && first && prior.id === first.id;
+        let deltaHtml = "";
+        if (first && first.id !== latest.id && firstIdx != null) {
+          const info = deltaInfo(latestIdx, firstIdx, {
+            lowerBetter: false,
+            digits: 2,
+            eps: 0.005,
+          });
+          if (info) {
+            deltaHtml +=
+              '<span class="delta neutral">' +
+              info.text +
+              " vs first segmental scan (" +
+              escapeHtml(fmt.date(first.date)) +
+              ")</span>";
+            if (sameAnchor && profile) {
+              deltaHtml += noiseLabelHtml(noiseVerdict(info.value, profile));
+            }
+          }
+        } else {
+          deltaHtml +=
+            '<span class="delta neutral">First segmental scan with limb muscle</span>';
+        }
+        if (prior && !sameAnchor && priorIdx != null) {
+          const info = deltaInfo(latestIdx, priorIdx, {
+            lowerBetter: false,
+            digits: 2,
+            eps: 0.005,
+          });
+          if (info) {
+            deltaHtml +=
+              '<span class="delta secondary neutral">' +
+              info.text +
+              " vs prior segmental (" +
+              escapeHtml(fmt.date(prior.date)) +
+              ")</span>";
+            if (profile) {
+              deltaHtml += noiseLabelHtml(noiseVerdict(info.value, profile));
+            }
+          }
+        }
+        const pounds = limbMuscleLb(latest);
+        if (pounds != null) {
+          deltaHtml +=
+            '<span class="delta secondary neutral">' +
+            escapeHtml(fmt.num(pounds, 1) + " lb arm and leg muscle") +
+            "</span>";
+        }
+        appendMetricCard(readout, {
+          label: "Latest",
+          title:
+            "Arm and leg muscle in kilograms divided by height in meters squared. BIA estimate from this scale, not a DEXA ALMI. For tracking the trend only.",
+          valueHtml:
+            fmt.num(latestIdx, 2) + '<span class="unit">kg/m²</span>',
+          deltaHtml: deltaHtml,
+        });
+      }
+    }
+
+    const ranged = scansInRange(limbAll, chartRange);
+    const indexPts = [];
+    ranged.forEach(function (s) {
+      const point = limbIndexPoint(s, height);
+      if (point) indexPts.push(point);
+    });
+    const smooth = ewmaSeries(
+      limbAll
+        .filter(function (s) {
+          return (
+            s &&
+            !s.partial &&
+            !isOffProtocol(s) &&
+            limbLeanIndexOf(s, height) != null
+          );
+        })
+        .map(function (s) {
+          return { x: s.date, y: limbLeanIndexOf(s, height) };
+        })
+    );
+
+    if (height == null) {
+      const msg =
+        "Limb lean index needs a logged height. Nothing is estimated without it.";
+      setChartEmpty("chartLimbLean", msg);
+      setTrendNote("chartLimbTrend", "");
+      attachChartSummary("chartLimbLean", msg);
+    } else if (!indexPts.length) {
+      const msg =
+        "No segmental scan in this range has left and right arm and leg muscle.";
+      setChartEmpty("chartLimbLean", msg);
+      setTrendNote("chartLimbTrend", "");
+      attachChartSummary("chartLimbLean", msg);
+    } else {
+      setChartEmpty("chartLimbLean", null);
+      const trend =
+        smooth.length < 2
+          ? "Not enough segmental scans for a smoothed trend. Partial scans are skipped."
+          : trendRateNoteFrom(smooth, "kg/m²", 3) + " Segmental scans only.";
+      setTrendNote("chartLimbTrend", trend);
+      makeLineChart(
+        "chartLimbLean",
+        indexPts,
+        "Limb lean index (kg/m²)",
+        null,
+        {
+          digits: 2,
+          yDigits: 2,
+          smooth: smooth.length >= 2 ? smooth : null,
+        }
+      );
+      attachChartSummary(
+        "chartLimbLean",
+        seriesSummary(
+          indexPts,
+          "Limb lean index in kilograms per square meter",
+          2
+        ) + " Segmental scale only. BIA estimate, not a DEXA ALMI."
+      );
+    }
+
+    const symRoot = document.getElementById("limbSymmetryReadout");
+    if (symRoot) {
+      symRoot.innerHTML =
+        symmetryItem("Arms", latest, first, "leftArmMuscle", "rightArmMuscle") +
+        symmetryItem("Legs", latest, first, "leftLegMuscle", "rightLegMuscle");
+    }
+    const armPts = [];
+    const legPts = [];
+    ranged.forEach(function (s) {
+      const arm = symmetryPoint(s, "leftArmMuscle", "rightArmMuscle");
+      const leg = symmetryPoint(s, "leftLegMuscle", "rightLegMuscle");
+      if (arm) armPts.push(arm);
+      if (leg) legPts.push(leg);
+    });
+    if (!armPts.length && !legPts.length) {
+      const msg =
+        "No segmental scan in this range has both sides for arms or legs.";
+      setChartEmpty("chartLimbSymmetry", msg);
+      attachChartSummary("chartLimbSymmetry", msg);
+      return;
+    }
+    setChartEmpty("chartLimbSymmetry", null);
+    makeMultiLineChart(
+      "chartLimbSymmetry",
+      [
+        { label: "Arms % difference", role: "accent", points: armPts },
+        { label: "Legs % difference", role: "limb", points: legPts },
+      ],
+      { digits: 1, yDigits: 1 }
+    );
+    attachChartSummary(
+      "chartLimbSymmetry",
+      seriesSummary(armPts, "Arm muscle percent difference", 1) +
+        " " +
+        seriesSummary(legPts, "Leg muscle percent difference", 1) +
+        " Percent difference is the gap between sides divided by the larger side."
+    );
+  }
+
   /**
    * Print-only sheet for the scale selected in the device toggle.
-   * Values come from the scan record or from leanLb / whtrOf. Missing stays a dash.
+   * Values come from the scan record or from leanLb / whtrOf / limbLeanIndexOf.
+   * Missing stays a dash.
    */
   function renderPrintReport(data) {
     const root = document.getElementById("printReport");
@@ -2008,6 +2398,36 @@
         show: (value) => fmt.num(value, 3),
       },
     ];
+    if (device && device.id === "segmental") {
+      metrics.push(
+        {
+          label: "Limb lean index (kg/m²)",
+          digits: 2,
+          read: (scan) => limbLeanIndexOf(scan, height),
+          show: (value) => fmt.num(value, 2),
+        },
+        {
+          label: "Arm difference (%)",
+          digits: 1,
+          read: (scan) =>
+            differencePct(
+              numericField(scan, "leftArmMuscle"),
+              numericField(scan, "rightArmMuscle")
+            ),
+          show: (value) => fmt.num(value, 1),
+        },
+        {
+          label: "Leg difference (%)",
+          digits: 1,
+          read: (scan) =>
+            differencePct(
+              numericField(scan, "leftLegMuscle"),
+              numericField(scan, "rightLegMuscle")
+            ),
+          show: (value) => fmt.num(value, 1),
+        }
+      );
+    }
 
     const rows = metrics
       .map((metric) => {
@@ -2042,7 +2462,11 @@
       "</th></tr></thead><tbody>" +
       rows +
       "</tbody></table>" +
-      '<p class="print-report-foot">Same scale only. Change is the latest scan minus that scan. A dash means the value was not on the scan.</p>';
+      '<p class="print-report-foot">Same scale only. Change is the latest scan minus that scan. A dash means the value was not on the scan.' +
+      (device && device.id === "segmental"
+        ? " Limb lean index is a BIA estimate, not a DEXA ALMI, and is for tracking the trend only."
+        : "") +
+      "</p>";
   }
 
   function renderMetrics(data) {
@@ -2588,6 +3012,11 @@
       return light ? "#0f766e" : "#e2e8f0";
     }
     if (role === "muted") return colors.text;
+    if (role === "limb") {
+      const light =
+        document.documentElement.getAttribute("data-theme") === "light";
+      return light ? "#0369a1" : "#7dd3fc";
+    }
     return colors.accent;
   }
 
@@ -2823,6 +3252,13 @@
       });
     });
     const ext = extentPad(allVals);
+    const yTicks = { color: colors.text };
+    if (extra && extra.yDigits != null) {
+      const yDigits = extra.yDigits;
+      yTicks.callback = function (value) {
+        return fmt.num(value, yDigits);
+      };
+    }
 
     const chart = new Chart(canvas, {
       type: "line",
@@ -2878,7 +3314,7 @@
             grid: { color: colors.grid, drawBorder: false },
           },
           y: {
-            ticks: { color: colors.text },
+            ticks: yTicks,
             grid: { color: colors.grid, drawBorder: false },
             suggestedMin: ext.suggestedMin,
             suggestedMax: ext.suggestedMax,
@@ -2992,6 +3428,8 @@
       "chartRfm",
       "chartFfmiFmi",
       "chartEcwRatio",
+      "chartLimbLean",
+      "chartLimbSymmetry",
     ].forEach((id) => {
       const c = typeof Chart !== "undefined" ? Chart.getChart(id) : null;
       if (c) c.destroy();
@@ -3252,6 +3690,7 @@
     );
 
     renderEcwChart(data);
+    renderLimbLean(data);
     renderComposition(data);
   }
 
